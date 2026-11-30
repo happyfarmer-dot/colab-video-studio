@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Colab Video Studio — 極簡 AI 影片生成</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <h1>Colab Video Studio</h1>
+      </div>
+      <button id="connBtn" class="conn-pill" type="button" title="設定 Colab 後端連線">
+        <span id="connStatusDot" class="status-dot offline"></span>
+        <span id="connStatusText">未連線 Colab</span>
+      </button>
+    </header>
+
+    <!-- Connection Settings Drawer (Collapsible) -->
+    <section id="connPanel" class="conn-panel hidden" aria-label="Colab 連線設定">
+      <div class="conn-grid">
+        <div class="field">
+          <label for="apiUrlInput">Colab Cloudflare Tunnel 網址</label>
+          <input
+            id="apiUrlInput"
+            type="url"
+            placeholder="https://xxxx-xxxx.trycloudflare.com"
+            autocomplete="off"
+          />
+        </div>
+        <div class="field field-token">
+          <label for="apiTokenInput">存取密碼（選填）</label>
+          <input
+            id="apiTokenInput"
+            type="password"
+            placeholder="若 Colab 有設定密碼請輸入"
+            autocomplete="off"
+          />
+        </div>
+        <div class="conn-actions">
+          <button id="connectSaveBtn" class="btn-secondary" type="button">測試並連線</button>
+        </div>
+      </div>
+      <p id="gpuInfoText" class="gpu-info hidden"></p>
+    </section>
+
+    <!-- Main Minimalist Workspace -->
+    <main class="studio-card">
+      <!-- Mode Switcher -->
+      <div class="mode-tabs" role="tablist" aria-label="生成模式">
+        <button
+          id="tabT2V"
+          class="mode-tab active"
+          role="tab"
+          aria-selected="true"
+          data-mode="t2v"
+          type="button"
+        >
+          文字生影片 (T2V)
+        </button>
+        <button
+          id="tabI2V"
+          class="mode-tab"
+          role="tab"
+          aria-selected="false"
+          data-mode="i2v"
+          type="button"
+        >
+          圖片生影片 (I2V)
+        </button>
+      </div>
+
+      <!-- I2V Image Upload Area -->
+      <div id="uploadSection" class="upload-section hidden">
+        <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="上傳參考圖片">
+          <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+          <div id="uploadPlaceholder" class="upload-placeholder">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="3"></rect>
+              <circle cx="8.5" cy="8.5" r="1.5"></circle>
+              <polyline points="21 15 16 10 5 21"></polyline>
+            </svg>
+            <span>點擊或拖曳上傳參考圖片（PNG / JPG / WebP）</span>
+          </div>
+          <div id="imagePreviewWrap" class="image-preview-wrap hidden">
+            <img id="imagePreview" alt="預覽圖片" />
+            <button id="clearImageBtn" class="clear-img-btn" type="button" title="移除圖片">✕</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Prompt Input -->
+      <div class="prompt-section">
+        <textarea
+          id="promptInput"
+          rows="4"
+          placeholder="描述你想生成的影片畫面（建議使用英文提示詞以獲得最佳畫質，例如：A cinematic drone shot of a misty mountain lake at sunrise, golden hour lighting, ultra detailed, 4k）..."
+        ></textarea>
+      </div>
+
+      <!-- Generate Action -->
+      <div class="action-bar">
+        <span class="auto-badge">CogVideoX-5B · 4-bit 最佳化參數</span>
+        <button id="generateBtn" class="btn-primary" type="button">
+          <span id="generateBtnText">開始生成影片</span>
+        </button>
+      </div>
+
+      <!-- Progress Bar -->
+      <div id="progressSection" class="progress-section hidden">
+        <div class="progress-header">
+          <span id="progressStage">準備中...</span>
+          <span id="progressPercent">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <p id="progressHint" class="progress-hint">Colab T4 免費 GPU 正在運算高品質 5B 量化模型，請保持分頁開啟。</p>
+      </div>
+
+      <!-- Error Banner -->
+      <div id="errorBanner" class="error-banner hidden" role="alert"></div>
+
+      <!-- Video Preview & Auto-Download Result -->
+      <section id="resultSection" class="result-section hidden" aria-label="生成結果">
+        <div class="video-frame">
+          <video id="resultVideo" controls autoplay loop playsinline></video>
+        </div>
+        <div class="result-footer">
+          <span id="resultNote" class="result-note">已自動下載 MP4 至您的電腦</span>
+          <a id="manualDownloadBtn" class="btn-secondary" download="generated_video.mp4">重新下載 MP4</a>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>由 Google Colab 免費 T4 GPU 驅動 · 影片不經第三方伺服器儲存</span>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
