@@ -1,27 +1,19 @@
-# Colab Video Studio
+# Colab Video Studio v2（行動優先 PWA）
 
-一個極簡風格的個人 AI 影片生成平台，完全利用 **Google Colab 免費版 T4 GPU (15GB VRAM)** 與 **Cloudflare Tunnel** 免費額度運行，不需付費 API、不佔用 Google Drive 空間。
+專為手機單手操作設計的個人 AI 影片生成工作室，完整發揮 **Google Colab GPU（T4 / L4 / A100）** 實力，免付費 API、免註冊第三方隧道。
 
-## 功能特色
-- **雙模式生成**：支援 **文字生影片 (T2V)** 與 **圖片生影片 (I2V)**。
-- **T4 15GB VRAM 極致畫質最佳化**：自動以 4-bit NF4 量化 + Sequential CPU Offload + VAE Tiling 載入 `CogVideoX-5b` / `CogVideoX-5b-I2V`，切換模式自動釋放 VRAM。
-- **極簡前端介面**：只需選擇模式、輸入提示詞（I2V 上傳圖片）即可一鍵生成，所有推論參數於後端自動最佳化。
-- **即時進度與自動下載**：顯示真實推論步數進度條，完成後即時預覽並**自動下載 MP4** 至本地電腦。
+## v2 核心升級亮點
+- **一鍵免複製連線**：Colab 精簡為單一表單儲存格，按一次播放鍵即出現紫色大按鈕 **「📱 點此一鍵開啟手機 App」**，點擊自動完成連線。
+- **行動優先 PWA 體驗**：底部四分頁單手導覽（創作 / 佇列 / 作品 / 狀態），可加入手機主畫面全螢幕使用。
+- **中文直出＋快捷運鏡標籤**：直接打中文即可由後端免費自動翻譯＋強化為電影級英文 Prompt，搭配空拍、慢動作、電影光影、日系動漫等一鍵標籤。
+- **雙檔位模型＋GPU 自動偵測**：
+  - **⚡ 快速出片**：`Lightricks/LTX-Video`（T2V / I2V，幾十秒出片，原生支援 `9:16`、`16:9`、`1:1`）
+  - **🎬 極致畫質**：`THUDM/CogVideoX-5b` & `CogVideoX-5b-I2V`（電影級細節，自動依 T4 / L4 / A100 選擇 4-bit 或 BF16 滿血）
+- **多任務排隊與斷線重連**：可連續送出多支影片排隊運算；切回 LINE 或鎖屏後回來自動同步進度。
+- **作品頁＋原生分享＋可選 Drive 備份**：完成影片直接預覽、下載 H.264 手機相容 MP4 或一鍵分享至 LINE / IG；Colab 可勾選同步備份至 Google Drive。
+- **手機遠端一鍵省額度關機**：「狀態」頁即時顯示 GPU / VRAM / 運行時間，用完一鍵呼叫 Colab 釋放執行階段，不浪費 Colab Pro 運算單元。
 
----
-
-## 快速開始
-
-### 步驟 1：啟動 Google Colab 後端
-1. 前往 [Google Colab](https://colab.research.google.com/)，點選「檔案 -> 上傳筆記本」，上傳 `colab_backend.ipynb`。
-2. 點選上方選單「執行階段 -> 變更執行階段類型」，選擇 **T4 GPU**。
-3. 依序執行 4 個儲存格（步驟 2 可選填存取密碼）。
-4. 複製第 4 個儲存格印出的 `https://xxxx.trycloudflare.com` 網址。
-
-### 步驟 2：開啟前端網頁
-- **方式 A（部署到免費 GitHub Pages）**：將本資料夾的 `index.html`、`styles.css`、`app.js` 推送至 GitHub Repository，並在 Repository Settings -> Pages 啟用 `main` 分支即可獲得專屬永久網址。
-- **方式 B（本機直接開啟）**：直接用瀏覽器雙擊開啟 `index.html` 即可使用。
-
-### 步驟 3：連線並生成
-1. 在網頁右上角點擊「未連線 Colab」，貼上步驟 1 複製的 Cloudflare Tunnel 網址（若有設密碼一併輸入），按下「測試並連線」。
-2. 連線成功後，輸入英文提示詞（I2V 模式請拖曳上傳圖片），點擊「開始生成影片」即可！
+## 快速連結
+- **手機 App 網頁（GitHub Pages）**：https://happyfarmer-dot.github.io/colab-video-studio/
+- **一鍵開啟 Google Colab 後端**：https://colab.research.google.com/github/happyfarmer-dot/colab-video-studio/blob/main/colab_backend.ipynb
+- **GitHub 儲存庫**：https://github.com/happyfarmer-dot/colab-video-studio

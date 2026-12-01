@@ -1,0 +1,18 @@
+{
+  "name": "Colab Video Studio",
+  "short_name": "Video Studio",
+  "description": "行動優先 AI 影片生成工作室，由 Google Colab GPU 驅動",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#090b10",
+  "theme_color": "#090b10",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

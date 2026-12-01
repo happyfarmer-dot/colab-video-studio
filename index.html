@@ -2,149 +2,349 @@
 <html lang="zh-Hant">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Colab Video Studio — 極簡 AI 影片生成</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#090b10" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Video Studio" />
+  <title>Colab Video Studio — 行動 AI 影片工作室</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Top Bar -->
-    <header class="topbar">
+  <div class="app-root">
+    <!-- Compact Sticky Mobile Header -->
+    <header class="app-header">
       <div class="brand">
-        <span class="brand-dot"></span>
-        <h1>Colab Video Studio</h1>
+        <img src="./icon.svg" alt="" class="brand-icon" />
+        <div class="brand-text">
+          <h1>Video Studio</h1>
+          <span id="headerGpuBadge" class="header-sub">Colab AI 影片工作室</span>
+        </div>
       </div>
-      <button id="connBtn" class="conn-pill" type="button" title="設定 Colab 後端連線">
-        <span id="connStatusDot" class="status-dot offline"></span>
-        <span id="connStatusText">未連線 Colab</span>
+      <button id="headerConnBtn" class="conn-chip" type="button" aria-label="檢視連線狀態">
+        <span id="headerConnDot" class="dot offline"></span>
+        <span id="headerConnLabel">未連線</span>
       </button>
     </header>
 
-    <!-- Connection Settings Drawer (Collapsible) -->
-    <section id="connPanel" class="conn-panel hidden" aria-label="Colab 連線設定">
-      <div class="conn-grid">
-        <div class="field">
-          <label for="apiUrlInput">Colab Cloudflare Tunnel 網址</label>
-          <input
-            id="apiUrlInput"
-            type="url"
-            placeholder="https://xxxx-xxxx.trycloudflare.com"
-            autocomplete="off"
-          />
+    <!-- Main Scrollable Content -->
+    <main class="app-main">
+      <!-- Offline Quick Banner (shown when not connected on Create/Queue/Gallery) -->
+      <div id="offlineBanner" class="offline-banner hidden">
+        <div class="offline-banner-text">
+          <strong>尚未連線至 Colab GPU</strong>
+          <span>在 Colab 點擊「全部執行」後，直接點輸出區的藍色一鍵按鈕即可自動連上。</span>
         </div>
-        <div class="field field-token">
-          <label for="apiTokenInput">存取密碼（選填）</label>
-          <input
-            id="apiTokenInput"
-            type="password"
-            placeholder="若 Colab 有設定密碼請輸入"
-            autocomplete="off"
-          />
-        </div>
-        <div class="conn-actions">
-          <button id="connectSaveBtn" class="btn-secondary" type="button">測試並連線</button>
+        <div class="offline-banner-actions">
+          <a
+            href="https://colab.research.google.com/github/happyfarmer-dot/colab-video-studio/blob/main/colab_backend.ipynb"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn-mini primary"
+          >
+            開啟 Colab
+          </a>
+          <button id="goStatusBtn" class="btn-mini" type="button">手動設定</button>
         </div>
       </div>
-      <p id="gpuInfoText" class="gpu-info hidden"></p>
-    </section>
 
-    <!-- Main Minimalist Workspace -->
-    <main class="studio-card">
-      <!-- Mode Switcher -->
-      <div class="mode-tabs" role="tablist" aria-label="生成模式">
-        <button
-          id="tabT2V"
-          class="mode-tab active"
-          role="tab"
-          aria-selected="true"
-          data-mode="t2v"
-          type="button"
-        >
-          文字生影片 (T2V)
-        </button>
-        <button
-          id="tabI2V"
-          class="mode-tab"
-          role="tab"
-          aria-selected="false"
-          data-mode="i2v"
-          type="button"
-        >
-          圖片生影片 (I2V)
-        </button>
-      </div>
+      <!-- TAB 1: CREATE -->
+      <section id="viewCreate" class="tab-view active" aria-label="創作影片">
+        <!-- T2V / I2V Mode Switch -->
+        <div class="segmented" role="tablist" aria-label="生成模式">
+          <button id="modeT2V" class="seg-btn active" type="button" role="tab" aria-selected="true" data-mode="t2v">
+            文字生影片 (T2V)
+          </button>
+          <button id="modeI2V" class="seg-btn" type="button" role="tab" aria-selected="false" data-mode="i2v">
+            圖片生影片 (I2V)
+          </button>
+        </div>
 
-      <!-- I2V Image Upload Area -->
-      <div id="uploadSection" class="upload-section hidden">
-        <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="上傳參考圖片">
-          <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp" hidden />
-          <div id="uploadPlaceholder" class="upload-placeholder">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3" y="3" width="18" height="18" rx="3"></rect>
-              <circle cx="8.5" cy="8.5" r="1.5"></circle>
-              <polyline points="21 15 16 10 5 21"></polyline>
-            </svg>
-            <span>點擊或拖曳上傳參考圖片（PNG / JPG / WebP）</span>
+        <!-- I2V Image Picker -->
+        <div id="i2vUploadCard" class="card hidden">
+          <div class="card-label-row">
+            <span class="card-label">參考圖片</span>
+            <span class="card-hint">支援相簿選取或拖曳</span>
           </div>
-          <div id="imagePreviewWrap" class="image-preview-wrap hidden">
-            <img id="imagePreview" alt="預覽圖片" />
-            <button id="clearImageBtn" class="clear-img-btn" type="button" title="移除圖片">✕</button>
+          <div id="dropZone" class="drop-zone" role="button" tabindex="0" aria-label="選取參考圖片">
+            <input id="imageInput" type="file" accept="image/*" hidden />
+            <div id="uploadEmpty" class="upload-empty">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="3"></rect>
+                <circle cx="8.5" cy="8.5" r="1.5"></circle>
+                <polyline points="21 15 16 10 5 21"></polyline>
+              </svg>
+              <span>點擊選擇手機照片</span>
+            </div>
+            <div id="uploadPreviewWrap" class="upload-preview-wrap hidden">
+              <img id="uploadPreviewImg" alt="參考圖片預覽" />
+              <button id="clearImgBtn" class="icon-close-btn" type="button" aria-label="移除圖片">✕</button>
+            </div>
           </div>
         </div>
-      </div>
 
-      <!-- Prompt Input -->
-      <div class="prompt-section">
-        <textarea
-          id="promptInput"
-          rows="4"
-          placeholder="描述你想生成的影片畫面（建議使用英文提示詞以獲得最佳畫質，例如：A cinematic drone shot of a misty mountain lake at sunrise, golden hour lighting, ultra detailed, 4k）..."
-        ></textarea>
-      </div>
+        <!-- Prompt Card -->
+        <div class="card">
+          <div class="card-label-row">
+            <label for="promptInput" class="card-label">畫面描述（直接打中文即可）</label>
+            <button id="clearPromptBtn" class="text-btn hidden" type="button">清空</button>
+          </div>
+          <textarea
+            id="promptInput"
+            rows="4"
+            placeholder="例如：夕陽下的台北 101 城市夜景，霓虹燈閃爍，車流光軌穿梭街道..."
+          ></textarea>
 
-      <!-- Generate Action -->
-      <div class="action-bar">
-        <span class="auto-badge">CogVideoX-5B · 4-bit 最佳化參數</span>
-        <button id="generateBtn" class="btn-primary" type="button">
-          <span id="generateBtnText">開始生成影片</span>
+          <!-- Auto Translate & Enhance Toggle -->
+          <label class="toggle-row">
+            <div class="toggle-copy">
+              <span class="toggle-title">自動翻譯＋電影級提示詞強化</span>
+              <span class="toggle-sub">免費在 Colab 自動轉成高品質英文 Prompt</span>
+            </div>
+            <input id="autoEnhanceToggle" type="checkbox" checked />
+            <span class="toggle-switch" aria-hidden="true"></span>
+          </label>
+
+          <!-- Quick Style & Camera Chips -->
+          <div class="chips-block">
+            <span class="chips-label">快捷運鏡與風格（點擊加入）</span>
+            <div id="styleChips" class="chips-scroll" role="group" aria-label="快捷運鏡與風格">
+              <!-- Populated by JS -->
+            </div>
+          </div>
+        </div>
+
+        <!-- Quality Tier & Aspect Ratio -->
+        <div class="card">
+          <div class="option-group">
+            <span class="card-label">生成檔位</span>
+            <div class="pill-grid two-col" id="qualityGrid">
+              <button class="choice-pill active" type="button" data-quality="fast">
+                <span class="choice-title">⚡ 快速出片</span>
+                <span class="choice-sub">LTX-Video · 約 30~60 秒</span>
+              </button>
+              <button class="choice-pill" type="button" data-quality="quality">
+                <span class="choice-title">🎬 極致畫質</span>
+                <span class="choice-sub">CogVideoX-5B · 電影細節</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="option-group">
+            <div class="card-label-row">
+              <span class="card-label">畫面比例</span>
+              <span id="ratioHint" class="card-hint">原生 9:16 直式短影音</span>
+            </div>
+            <div class="pill-grid three-col" id="ratioGrid">
+              <button class="choice-pill compact active" type="button" data-ratio="9:16">
+                <span class="ratio-box r-9-16"></span>
+                <span>9:16 直式</span>
+              </button>
+              <button class="choice-pill compact" type="button" data-ratio="16:9">
+                <span class="ratio-box r-16-9"></span>
+                <span>16:9 橫式</span>
+              </button>
+              <button class="choice-pill compact" type="button" data-ratio="1:1">
+                <span class="ratio-box r-1-1"></span>
+                <span>1:1 方形</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Primary CTA -->
+        <button id="submitJobBtn" class="btn-cta" type="button">
+          <span id="submitBtnText">✨ 加入生成佇列</span>
         </button>
-      </div>
+        <p class="submit-footnote">可連續送出多個靈感排隊，切換 App 或鎖屏也不會中斷運算。</p>
+      </section>
 
-      <!-- Progress Bar -->
-      <div id="progressSection" class="progress-section hidden">
-        <div class="progress-header">
-          <span id="progressStage">準備中...</span>
-          <span id="progressPercent">0%</span>
+      <!-- TAB 2: QUEUE -->
+      <section id="viewQueue" class="tab-view" aria-label="生成佇列">
+        <div class="section-head">
+          <h2>任務佇列</h2>
+          <button id="refreshQueueBtn" class="btn-mini" type="button">重新整理</button>
         </div>
-        <div class="progress-track">
-          <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+        <div id="queueList" class="stack-list"></div>
+        <div id="queueEmpty" class="empty-state hidden">
+          <div class="empty-icon">🎬</div>
+          <p class="empty-title">目前沒有進行中的任務</p>
+          <p class="empty-sub">到「創作」分頁輸入靈感，支援一次排隊多支影片！</p>
+          <button class="btn-mini primary" type="button" data-nav="create">前往創作</button>
         </div>
-        <p id="progressHint" class="progress-hint">Colab T4 免費 GPU 正在運算高品質 5B 量化模型，請保持分頁開啟。</p>
-      </div>
+      </section>
 
-      <!-- Error Banner -->
-      <div id="errorBanner" class="error-banner hidden" role="alert"></div>
-
-      <!-- Video Preview & Auto-Download Result -->
-      <section id="resultSection" class="result-section hidden" aria-label="生成結果">
-        <div class="video-frame">
-          <video id="resultVideo" controls autoplay loop playsinline></video>
+      <!-- TAB 3: GALLERY -->
+      <section id="viewGallery" class="tab-view" aria-label="本次作品">
+        <div class="section-head">
+          <h2>本次作品</h2>
+          <span id="galleryCount" class="muted-tag">0 支影片</span>
         </div>
-        <div class="result-footer">
-          <span id="resultNote" class="result-note">已自動下載 MP4 至您的電腦</span>
-          <a id="manualDownloadBtn" class="btn-secondary" download="generated_video.mp4">重新下載 MP4</a>
+        <div id="galleryList" class="stack-list"></div>
+        <div id="galleryEmpty" class="empty-state hidden">
+          <div class="empty-icon">🎞️</div>
+          <p class="empty-title">尚未有完成的影片</p>
+          <p class="empty-sub">影片生成完成後會自動出現在這裡，支援直接預覽、下載或一鍵分享到 LINE / IG。</p>
+        </div>
+      </section>
+
+      <!-- TAB 4: STATUS & CONTROLS -->
+      <section id="viewStatus" class="tab-view" aria-label="Colab 狀態與設定">
+        <!-- Connection Card -->
+        <div class="card">
+          <div class="card-label-row">
+            <span class="card-label">Colab 連線設定</span>
+            <a
+              href="https://colab.research.google.com/github/happyfarmer-dot/colab-video-studio/blob/main/colab_backend.ipynb"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-link"
+            >
+              開啟 Colab ↗
+            </a>
+          </div>
+          <div class="form-field">
+            <label for="apiUrlInput">Cloudflare Tunnel 網址</label>
+            <input
+              id="apiUrlInput"
+              type="url"
+              placeholder="https://xxxx-xxxx.trycloudflare.com"
+              autocomplete="off"
+              inputmode="url"
+            />
+          </div>
+          <div class="form-field">
+            <label for="apiTokenInput">存取密碼（選填）</label>
+            <input
+              id="apiTokenInput"
+              type="password"
+              placeholder="若 Colab 有設定密碼請輸入"
+              autocomplete="off"
+            />
+          </div>
+          <button id="saveConnectBtn" class="btn-secondary full" type="button">測試並儲存連線</button>
+          <p class="hint-paragraph">
+            💡 <strong>最省事用法</strong>：開啟 Colab 執行後，直接點擊輸出區的藍色「開啟手機 App」按鈕，網址與密碼會自動帶入，無需手動貼上。
+          </p>
+        </div>
+
+        <!-- GPU Telemetry Card -->
+        <div class="card">
+          <div class="card-label-row">
+            <span class="card-label">Colab GPU 即時狀態</span>
+            <button id="refreshStatusBtn" class="text-btn" type="button">更新</button>
+          </div>
+          <div class="stat-grid">
+            <div class="stat-item">
+              <span class="stat-k">GPU 型號</span>
+              <strong id="statGpu" class="stat-v">—</strong>
+            </div>
+            <div class="stat-item">
+              <span class="stat-k">運算模式</span>
+              <strong id="statPrecision" class="stat-v">—</strong>
+            </div>
+            <div class="stat-item">
+              <span class="stat-k">已運行時間</span>
+              <strong id="statUptime" class="stat-v">—</strong>
+            </div>
+            <div class="stat-item">
+              <span class="stat-k">目前載入模型</span>
+              <strong id="statModel" class="stat-v">—</strong>
+            </div>
+          </div>
+
+          <div class="vram-box">
+            <div class="card-label-row">
+              <span class="stat-k">VRAM 使用量</span>
+              <span id="statVramText" class="stat-k">0 / 0 GB</span>
+            </div>
+            <div class="progress-track">
+              <div id="statVramBar" class="progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div class="drive-pill" id="statDriveBadge">Google Drive 備份：未連線</div>
+        </div>
+
+        <!-- Colab Pro Quota Control -->
+        <div class="card danger-zone">
+          <span class="card-label">Colab Pro 額度管理</span>
+          <p class="hint-paragraph">
+            用完影片生成後，可直接從手機一鍵釋放 Colab 執行階段，避免背景掛機持續消耗運算單元。
+          </p>
+          <div class="btn-row">
+            <button id="unloadModelBtn" class="btn-secondary" type="button">🧹 清空 VRAM</button>
+            <button id="shutdownColabBtn" class="btn-danger" type="button">⏻ 停止 Colab 省額度</button>
+          </div>
         </div>
       </section>
     </main>
 
-    <footer class="footer">
-      <span>由 Google Colab 免費 T4 GPU 驅動 · 影片不經第三方伺服器儲存</span>
-    </footer>
+    <!-- Bottom Mobile Navigation Bar -->
+    <nav class="bottom-nav" aria-label="主導覽列">
+      <button class="nav-item active" type="button" data-nav="create">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"></path>
+        </svg>
+        <span>創作</span>
+      </button>
+      <button class="nav-item" type="button" data-nav="queue">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="8" y1="6" x2="21" y2="6"></line>
+            <line x1="8" y1="12" x2="21" y2="12"></line>
+            <line x1="8" y1="18" x2="21" y2="18"></line>
+            <circle cx="3.5" cy="6" r="1"></circle>
+            <circle cx="3.5" cy="12" r="1"></circle>
+            <circle cx="3.5" cy="18" r="1"></circle>
+          </svg>
+          <span id="navQueueBadge" class="nav-badge hidden">0</span>
+        </span>
+        <span>佇列</span>
+      </button>
+      <button class="nav-item" type="button" data-nav="gallery">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="16" rx="3"></rect>
+            <polygon points="10 9 15 12 10 15 10 9"></polygon>
+          </svg>
+          <span id="navGalleryBadge" class="nav-badge green hidden">0</span>
+        </span>
+        <span>作品</span>
+      </button>
+      <button class="nav-item" type="button" data-nav="status">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+        <span>狀態</span>
+      </button>
+    </nav>
   </div>
 
-  <script src="app.js"></script>
+  <!-- Confirm Modal for Remote Colab Shutdown -->
+  <div id="shutdownModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-card">
+      <h3 id="modalTitle">確定要停止並釋放 Colab 嗎？</h3>
+      <p>
+        這會立即關閉目前的後端伺服器並釋放 Colab GPU 執行階段以節省運算單元。未下載的暫存影片（若未開啟 Google Drive 備份）將會清空。
+      </p>
+      <div class="modal-actions">
+        <button id="cancelShutdownBtn" class="btn-secondary" type="button">先不要</button>
+        <button id="confirmShutdownBtn" class="btn-danger" type="button">確認停止 Colab</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Toast -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="./app.js"></script>
 </body>
 </html>
