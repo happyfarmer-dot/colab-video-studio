@@ -1,11 +1,13 @@
 import gc
+import io
 import json
 import os
 import queue
-import re
 import shutil
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -43,18 +45,6 @@ UPLOAD_DIR = Path("/tmp/cvs_uploads")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-STYLE_TAG_MAP = {
-    "drone": "sweeping aerial drone shot",
-    "cinematic": "cinematic volumetric lighting, 35mm film aesthetic",
-    "slowmo": "smooth dramatic slow motion",
-    "golden": "warm golden hour sunset glow",
-    "cyberpunk": "vibrant cyberpunk neon atmosphere, moody reflections",
-    "anime": "high quality Japanese anime art style, expressive animation",
-    "macro": "ultra detailed macro close-up shot, shallow depth of field",
-    "dreamy": "soft dreamy bokeh, ethereal atmospheric lighting",
-    "tracking": "smooth cinematic camera tracking shot",
-}
-
 
 def detect_gpu_profile() -> dict:
     if not torch.cuda.is_available():
@@ -75,7 +65,7 @@ def detect_gpu_profile() -> dict:
         label = "L4/24GB 加速最佳化"
     else:
         tier = "t4"
-        label = "T4/15GB 4-bit 最佳化"
+        label = "T4/15GB 低記憶體防爆最佳化"
     return {
         "gpu_name": name,
         "vram_total_gb": total_gb,
@@ -119,8 +109,6 @@ def translate_to_english(text: str) -> str:
         except Exception:
             pass
     try:
-        import urllib.parse
-        import urllib.request
         url = (
             "https://translate.googleapis.com/translate_a/single"
             "?client=gtx&sl=auto&tl=en&dt=t&q=" + urllib.parse.quote(text)
@@ -136,17 +124,18 @@ def translate_to_english(text: str) -> str:
     return text
 
 
-def translate_and_enhance(prompt: str, style_tags: List[str], auto_enhance: bool) -> str:
+def translate_and_enhance(prompt: str, auto_enhance: bool) -> str:
     base = prompt.strip()
     translated = translate_to_english(base) if (auto_enhance and has_non_ascii(base)) else base
-
-    tag_phrases = [STYLE_TAG_MAP[t] for t in style_tags if t in STYLE_TAG_MAP]
-    parts = [translated]
-    if tag_phrases:
-        parts.append(", ".join(tag_phrases))
     if auto_enhance:
-        parts.append("high detail, smooth natural motion, crisp focus, high quality video")
-    return ", ".join(p for p in parts if p)
+        return f"{translated}, high detail, smooth natural motion, crisp focus, high quality video"
+    return translated
+
+
+def free_memory():
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def unload_pipeline():
@@ -156,12 +145,68 @@ def unload_pipeline():
             del current_pipe
             current_pipe = None
             current_pipe_key = None
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            free_memory()
 
 
-def load_pipeline(quality: str, mode: str, job_id: str):
+def update_job(job_id: str, **kwargs):
+    with jobs_lock:
+        if job_id in jobs_map:
+            jobs_map[job_id].update(kwargs)
+
+
+def encode_prompt_low_ram(model_id: str, prompt: str, negative_prompt: Optional[str], dtype, job_id: str):
+    """
+    Two-stage low-RAM encoder:
+    Loads T5 text_encoder in 4-bit directly on GPU (~2.8GB VRAM, ~1GB RAM),
+    encodes prompt embeddings, then immediately frees T5 before loading the video transformer.
+    This prevents Colab T4's 12.7GB System RAM OOM crash!
+    """
+    from transformers import BitsAndBytesConfig, T5EncoderModel, T5Tokenizer
+
+    update_job(job_id, progress=7, message="正在載入文字編碼器（低記憶體防爆模式）...")
+    tokenizer = T5Tokenizer.from_pretrained(model_id, subfolder="tokenizer")
+    bnb_cfg = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=dtype,
+    )
+    text_encoder = T5EncoderModel.from_pretrained(
+        model_id,
+        subfolder="text_encoder",
+        quantization_config=bnb_cfg,
+        device_map={"": 0},
+        low_cpu_mem_usage=True,
+    )
+    text_encoder.eval()
+
+    def _encode(text: str, max_len: int):
+        inputs = tokenizer(
+            text,
+            padding="max_length",
+            max_length=max_len,
+            truncation=True,
+            add_special_tokens=True,
+            return_tensors="pt",
+        )
+        input_ids = inputs.input_ids.to("cuda")
+        attn_mask = inputs.attention_mask.to("cuda")
+        with torch.no_grad():
+            embeds = text_encoder(input_ids, attention_mask=attn_mask)[0].to(dtype=dtype)
+        return embeds, attn_mask
+
+    max_len = 128 if "LTX" in model_id else 226
+    prompt_embeds, prompt_mask = _encode(prompt, max_len)
+    neg_embeds, neg_mask = (None, None)
+    if negative_prompt is not None:
+        neg_embeds, neg_mask = _encode(negative_prompt, max_len)
+
+    del text_encoder
+    del tokenizer
+    free_memory()
+    return prompt_embeds, prompt_mask, neg_embeds, neg_mask
+
+
+def load_video_pipeline(quality: str, mode: str, dtype, job_id: str):
     global current_pipe_key, current_pipe
     pipe_key = f"{quality}:{mode}"
 
@@ -176,7 +221,7 @@ def load_pipeline(quality: str, mode: str, job_id: str):
         "quality:i2v": "CogVideoX-5B (I2V)",
     }[pipe_key]
 
-    update_job(job_id, progress=6, message=f"正在下載/載入 {display_name}（首次下載權重約需 2~4 分鐘）...")
+    update_job(job_id, progress=10, message=f"正在載入影片生成模型 {display_name}...")
     unload_pipeline()
 
     from diffusers import (
@@ -188,22 +233,30 @@ def load_pipeline(quality: str, mode: str, job_id: str):
     )
 
     tier = GPU_PROFILE["gpu_tier"]
-    # T4 does not natively accelerate bfloat16; use float16 on T4, bfloat16 on L4/A100
-    dtype = torch.float16 if tier == "t4" else torch.bfloat16
 
     if quality == "fast":
         model_id = "Lightricks/LTX-Video"
         pipe_cls = LTXPipeline if mode == "t2v" else LTXImageToVideoPipeline
-        pipe = pipe_cls.from_pretrained(model_id, torch_dtype=dtype)
-        if tier == "high":
-            pipe.to("cuda")
-        else:
-            pipe.enable_model_cpu_offload()
+        # text_encoder=None saves ~9.5GB System RAM and ~9.5GB VRAM!
+        pipe = pipe_cls.from_pretrained(
+            model_id,
+            text_encoder=None,
+            tokenizer=None,
+            torch_dtype=dtype,
+            low_cpu_mem_usage=True,
+        )
+        pipe.to("cuda")
         pipe.vae.enable_tiling()
     else:
         model_id = "THUDM/CogVideoX-5b" if mode == "t2v" else "THUDM/CogVideoX-5b-I2V"
         pipe_cls = CogVideoXPipeline if mode == "t2v" else CogVideoXImageToVideoPipeline
-        pipe = pipe_cls.from_pretrained(model_id, torch_dtype=dtype)
+        pipe = pipe_cls.from_pretrained(
+            model_id,
+            text_encoder=None,
+            tokenizer=None,
+            torch_dtype=dtype,
+            low_cpu_mem_usage=True,
+        )
         pipe.scheduler = CogVideoXDPMScheduler.from_config(
             pipe.scheduler.config, timestep_spacing="trailing"
         )
@@ -212,7 +265,6 @@ def load_pipeline(quality: str, mode: str, job_id: str):
         elif tier == "mid":
             pipe.enable_model_cpu_offload()
         else:
-            # Sequential CPU offload uses ~5GB VRAM peak on T4 without meta-tensor quantization bugs
             pipe.enable_sequential_cpu_offload()
         pipe.vae.enable_slicing()
         pipe.vae.enable_tiling()
@@ -265,12 +317,6 @@ def save_mp4_mobile(frames, out_path: Path, fps: int):
         export_to_video(frames, str(out_path), fps=fps)
 
 
-def update_job(job_id: str, **kwargs):
-    with jobs_lock:
-        if job_id in jobs_map:
-            jobs_map[job_id].update(kwargs)
-
-
 def process_job(job_id: str):
     global worker_busy
     with jobs_lock:
@@ -284,18 +330,36 @@ def process_job(job_id: str):
 
     worker_busy = True
     try:
-        enhanced = translate_and_enhance(
-            job["prompt"], job["style_tags"], job["auto_enhance"]
-        )
+        enhanced = translate_and_enhance(job["prompt"], job["auto_enhance"])
         update_job(job_id, enhanced_prompt=enhanced, progress=4)
 
         quality = job["quality"]
         mode = job["mode"]
         aspect = job["aspect_ratio"]
         tier = GPU_PROFILE["gpu_tier"]
+        dtype = torch.float16 if tier == "t4" else torch.bfloat16
 
-        pipe = load_pipeline(quality, mode, job_id)
-        update_job(job_id, progress=12, message="模型就緒，開始影片推論...")
+        model_id = (
+            "Lightricks/LTX-Video"
+            if quality == "fast"
+            else ("THUDM/CogVideoX-5b" if mode == "t2v" else "THUDM/CogVideoX-5b-I2V")
+        )
+        neg_prompt = (
+            "worst quality, inconsistent motion, blurry, jittery, distorted"
+            if quality == "fast"
+            else ""
+        )
+
+        # Free video model first if switching or on T4 so T5 4-bit has clean VRAM
+        if tier == "t4":
+            unload_pipeline()
+
+        prompt_embeds, prompt_mask, neg_embeds, neg_mask = encode_prompt_low_ram(
+            model_id, enhanced, neg_prompt, dtype, job_id
+        )
+
+        pipe = load_video_pipeline(quality, mode, dtype, job_id)
+        update_job(job_id, progress=14, message="模型就緒，開始 GPU 影片推論...")
 
         seed = int(torch.seed() % (2**31))
         generator = torch.Generator(device="cpu").manual_seed(seed)
@@ -303,8 +367,8 @@ def process_job(job_id: str):
         if quality == "fast":
             if tier == "t4":
                 dims = {"9:16": (416, 736), "16:9": (736, 416), "1:1": (512, 512)}
-                num_frames = 65
-                steps = 28
+                num_frames = 57
+                steps = 25
             else:
                 dims = {"9:16": (480, 832), "16:9": (832, 480), "1:1": (640, 640)}
                 num_frames = 81
@@ -313,17 +377,19 @@ def process_job(job_id: str):
             fps = 24
 
             def step_cb(pipe_obj, step_idx, timestep, cb_kwargs):
-                pct = 12 + int(((step_idx + 1) / steps) * 80)
+                pct = 14 + int(((step_idx + 1) / steps) * 78)
                 update_job(
                     job_id,
                     progress=min(pct, 92),
-                    message=f"LTX-Video 快速推論中（第 {step_idx + 1} / {steps} 步）...",
+                    message=f"LTX-Video GPU 推論中（第 {step_idx + 1} / {steps} 步）...",
                 )
                 return cb_kwargs
 
             kwargs = {
-                "prompt": enhanced,
-                "negative_prompt": "worst quality, inconsistent motion, blurry, jittery, distorted",
+                "prompt_embeds": prompt_embeds,
+                "prompt_attention_mask": prompt_mask,
+                "negative_prompt_embeds": neg_embeds,
+                "negative_prompt_attention_mask": neg_mask,
                 "width": width,
                 "height": height,
                 "num_frames": num_frames,
@@ -343,16 +409,17 @@ def process_job(job_id: str):
             fps = 8
 
             def step_cb(pipe_obj, step_idx, timestep, cb_kwargs):
-                pct = 12 + int(((step_idx + 1) / steps) * 80)
+                pct = 14 + int(((step_idx + 1) / steps) * 78)
                 update_job(
                     job_id,
                     progress=min(pct, 92),
-                    message=f"CogVideoX-5B 極致推論中（第 {step_idx + 1} / {steps} 步）...",
+                    message=f"CogVideoX-5B 推論中（第 {step_idx + 1} / {steps} 步）...",
                 )
                 return cb_kwargs
 
             kwargs = {
-                "prompt": enhanced,
+                "prompt_embeds": prompt_embeds,
+                "negative_prompt_embeds": neg_embeds,
                 "num_videos_per_prompt": 1,
                 "num_inference_steps": steps,
                 "num_frames": num_frames,
@@ -401,9 +468,7 @@ def process_job(job_id: str):
         )
     finally:
         worker_busy = False
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        free_memory()
 
 
 def worker_loop():
@@ -494,7 +559,6 @@ def enqueue_t2v(req: T2VJobRequest, x_access_token: Optional[str] = Header(defau
         "aspect_ratio": req.aspect_ratio if req.aspect_ratio in ("9:16", "16:9", "1:1") else "9:16",
         "prompt": req.prompt.strip(),
         "enhanced_prompt": "",
-        "style_tags": req.style_tags or [],
         "auto_enhance": bool(req.auto_enhance),
         "state": "queued",
         "progress": 0,
@@ -526,18 +590,11 @@ async def enqueue_i2v(
     job_id = uuid.uuid4().hex[:12]
     try:
         raw = await image.read()
-        img = Image.open(image.file if not raw else __import__("io").BytesIO(raw))
+        img = Image.open(io.BytesIO(raw))
         img_path = UPLOAD_DIR / f"{job_id}.png"
         img.convert("RGB").save(img_path)
     except Exception:
         raise HTTPException(status_code=400, detail="無法解析上傳的圖片")
-
-    try:
-        parsed_tags = json.loads(style_tags)
-        if not isinstance(parsed_tags, list):
-            parsed_tags = []
-    except Exception:
-        parsed_tags = []
 
     job = {
         "id": job_id,
@@ -546,7 +603,6 @@ async def enqueue_i2v(
         "aspect_ratio": aspect_ratio if aspect_ratio in ("9:16", "16:9", "1:1") else "9:16",
         "prompt": prompt.strip(),
         "enhanced_prompt": "",
-        "style_tags": parsed_tags,
         "auto_enhance": auto_enhance.lower() == "true",
         "image_path": str(img_path),
         "state": "queued",
