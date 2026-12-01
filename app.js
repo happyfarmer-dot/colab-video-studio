@@ -3,24 +3,11 @@ const STORAGE = {
   apiToken: "cvs_v2_api_token",
 };
 
-const STYLE_TAGS = [
-  { id: "drone", label: "空拍運鏡" },
-  { id: "cinematic", label: "電影光影" },
-  { id: "slowmo", label: "慢動作" },
-  { id: "golden", label: "黃金時刻" },
-  { id: "cyberpunk", label: "賽博龐克" },
-  { id: "anime", label: "日系動漫" },
-  { id: "macro", label: "微距特寫" },
-  { id: "dreamy", label: "柔焦夢幻" },
-  { id: "tracking", label: "跟拍鏡頭" },
-];
-
 const state = {
   tab: "create",
   mode: "t2v",
   quality: "fast",
   aspectRatio: "9:16",
-  selectedTags: new Set(),
   selectedFile: null,
   apiUrl: localStorage.getItem(STORAGE.apiUrl) || "",
   apiToken: localStorage.getItem(STORAGE.apiToken) || "",
@@ -64,7 +51,6 @@ const clearImgBtn = document.getElementById("clearImgBtn");
 const promptInput = document.getElementById("promptInput");
 const clearPromptBtn = document.getElementById("clearPromptBtn");
 const autoEnhanceToggle = document.getElementById("autoEnhanceToggle");
-const styleChipsEl = document.getElementById("styleChips");
 const qualityGrid = document.getElementById("qualityGrid");
 const ratioGrid = document.getElementById("ratioGrid");
 const ratioHint = document.getElementById("ratioHint");
@@ -170,26 +156,6 @@ goStatusBtn.addEventListener("click", () => switchTab("status"));
 function updateOfflineBanner() {
   const show = !state.connected && state.tab !== "status";
   offlineBanner.classList.toggle("hidden", !show);
-}
-
-// Render Style Chips
-function renderStyleChips() {
-  styleChipsEl.innerHTML = "";
-  STYLE_TAGS.forEach((tag) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `chip ${state.selectedTags.has(tag.id) ? "selected" : ""}`;
-    btn.textContent = `+ ${tag.label}`;
-    btn.addEventListener("click", () => {
-      if (state.selectedTags.has(tag.id)) {
-        state.selectedTags.delete(tag.id);
-      } else {
-        state.selectedTags.add(tag.id);
-      }
-      renderStyleChips();
-    });
-    styleChipsEl.appendChild(btn);
-  });
 }
 
 // Mode, Quality, Aspect Ratio Handlers
@@ -549,7 +515,7 @@ async function submitJob() {
   submitJobBtn.disabled = true;
   submitBtnText.textContent = "送出任務中...";
 
-  const tags = Array.from(state.selectedTags);
+  const tags = [];
   const autoEnhance = autoEnhanceToggle.checked;
 
   try {
@@ -811,7 +777,6 @@ if ("serviceWorker" in navigator) {
 
 // Init
 async function init() {
-  renderStyleChips();
   updateRatioHint();
   const fromMagicLink = applyMagicLink();
   apiUrlInput.value = state.apiUrl;

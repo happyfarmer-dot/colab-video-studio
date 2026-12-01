@@ -24,16 +24,6 @@ try:
 except Exception:
     GoogleTranslator = None
 
-from diffusers import (
-    CogVideoXDPMScheduler,
-    CogVideoXImageToVideoPipeline,
-    CogVideoXPipeline,
-    LTXImageToVideoPipeline,
-    LTXPipeline,
-    PipelineQuantizationConfig,
-)
-from diffusers.utils import export_to_video
-
 app = FastAPI(title="Colab Video Studio v2 Backend")
 app.add_middleware(
     CORSMiddleware,
@@ -170,6 +160,15 @@ def load_pipeline(quality: str, mode: str, job_id: str):
     update_job(job_id, progress=5, message=f"正在載入模型 {display_name}（初次載入需下載權重）...")
     unload_pipeline()
 
+    from diffusers import (
+        CogVideoXDPMScheduler,
+        CogVideoXImageToVideoPipeline,
+        CogVideoXPipeline,
+        LTXImageToVideoPipeline,
+        LTXPipeline,
+        PipelineQuantizationConfig,
+    )
+
     tier = GPU_PROFILE["gpu_tier"]
 
     if quality == "fast":
@@ -277,6 +276,7 @@ def save_mp4_mobile(frames, out_path: Path, fps: int):
             writer.append_data(arr)
         writer.close()
     except Exception:
+        from diffusers.utils import export_to_video
         export_to_video(frames, str(out_path), fps=fps)
 
 
