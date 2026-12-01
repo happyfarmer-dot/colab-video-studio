@@ -110,16 +110,35 @@ def has_non_ascii(text: str) -> bool:
     return any(ord(ch) > 127 for ch in text)
 
 
+def translate_to_english(text: str) -> str:
+    if GoogleTranslator is not None:
+        try:
+            res = GoogleTranslator(source="auto", target="en").translate(text)
+            if res and res.strip() and not has_non_ascii(res):
+                return res.strip()
+        except Exception:
+            pass
+    try:
+        import urllib.parse
+        import urllib.request
+        url = (
+            "https://translate.googleapis.com/translate_a/single"
+            "?client=gtx&sl=auto&tl=en&dt=t&q=" + urllib.parse.quote(text)
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            translated = "".join(part[0] for part in data[0] if part and part[0])
+            if translated.strip():
+                return translated.strip()
+    except Exception:
+        pass
+    return text
+
+
 def translate_and_enhance(prompt: str, style_tags: List[str], auto_enhance: bool) -> str:
     base = prompt.strip()
-    translated = base
-    if auto_enhance and has_non_ascii(base) and GoogleTranslator is not None:
-        try:
-            res = GoogleTranslator(source="auto", target="en").translate(base)
-            if res and res.strip():
-                translated = res.strip()
-        except Exception:
-            translated = base
+    translated = translate_to_english(base) if (auto_enhance and has_non_ascii(base)) else base
 
     tag_phrases = [STYLE_TAG_MAP[t] for t in style_tags if t in STYLE_TAG_MAP]
     parts = [translated]
@@ -157,7 +176,7 @@ def load_pipeline(quality: str, mode: str, job_id: str):
         "quality:i2v": "CogVideoX-5B (I2V)",
     }[pipe_key]
 
-    update_job(job_id, progress=5, message=f"正在載入模型 {display_name}（初次載入需下載權重）...")
+    update_job(job_id, progress=6, message=f"正在下載/載入 {display_name}（首次下載權重約需 2~4 分鐘）...")
     unload_pipeline()
 
     from diffusers import (
@@ -166,71 +185,37 @@ def load_pipeline(quality: str, mode: str, job_id: str):
         CogVideoXPipeline,
         LTXImageToVideoPipeline,
         LTXPipeline,
-        PipelineQuantizationConfig,
     )
 
     tier = GPU_PROFILE["gpu_tier"]
+    # T4 does not natively accelerate bfloat16; use float16 on T4, bfloat16 on L4/A100
+    dtype = torch.float16 if tier == "t4" else torch.bfloat16
 
     if quality == "fast":
         model_id = "Lightricks/LTX-Video"
         pipe_cls = LTXPipeline if mode == "t2v" else LTXImageToVideoPipeline
+        pipe = pipe_cls.from_pretrained(model_id, torch_dtype=dtype)
         if tier == "high":
-            pipe = pipe_cls.from_pretrained(model_id, torch_dtype=torch.bfloat16)
             pipe.to("cuda")
-            pipe.vae.enable_tiling()
         else:
-            compute_dtype = torch.bfloat16 if tier == "mid" else torch.float16
-            quant_config = PipelineQuantizationConfig(
-                quant_backend="bitsandbytes_4bit",
-                quant_kwargs={
-                    "load_in_4bit": True,
-                    "bnb_4bit_quant_type": "nf4",
-                    "bnb_4bit_compute_dtype": compute_dtype,
-                },
-                components_to_quantize=["text_encoder"],
-            )
-            pipe = pipe_cls.from_pretrained(
-                model_id,
-                quantization_config=quant_config,
-                torch_dtype=torch.bfloat16,
-            )
             pipe.enable_model_cpu_offload()
-            pipe.vae.enable_tiling()
+        pipe.vae.enable_tiling()
     else:
         model_id = "THUDM/CogVideoX-5b" if mode == "t2v" else "THUDM/CogVideoX-5b-I2V"
         pipe_cls = CogVideoXPipeline if mode == "t2v" else CogVideoXImageToVideoPipeline
+        pipe = pipe_cls.from_pretrained(model_id, torch_dtype=dtype)
+        pipe.scheduler = CogVideoXDPMScheduler.from_config(
+            pipe.scheduler.config, timestep_spacing="trailing"
+        )
         if tier == "high":
-            pipe = pipe_cls.from_pretrained(model_id, torch_dtype=torch.bfloat16)
-            pipe.scheduler = CogVideoXDPMScheduler.from_config(
-                pipe.scheduler.config, timestep_spacing="trailing"
-            )
             pipe.to("cuda")
-            pipe.vae.enable_tiling()
+        elif tier == "mid":
+            pipe.enable_model_cpu_offload()
         else:
-            compute_dtype = torch.bfloat16 if tier == "mid" else torch.float16
-            quant_config = PipelineQuantizationConfig(
-                quant_backend="bitsandbytes_4bit",
-                quant_kwargs={
-                    "load_in_4bit": True,
-                    "bnb_4bit_quant_type": "nf4",
-                    "bnb_4bit_compute_dtype": compute_dtype,
-                },
-                components_to_quantize=["text_encoder", "transformer"],
-            )
-            pipe = pipe_cls.from_pretrained(
-                model_id,
-                quantization_config=quant_config,
-                torch_dtype=compute_dtype,
-            )
-            pipe.scheduler = CogVideoXDPMScheduler.from_config(
-                pipe.scheduler.config, timestep_spacing="trailing"
-            )
-            if tier == "mid":
-                pipe.enable_model_cpu_offload()
-            else:
-                pipe.enable_sequential_cpu_offload()
-            pipe.vae.enable_slicing()
-            pipe.vae.enable_tiling()
+            # Sequential CPU offload uses ~5GB VRAM peak on T4 without meta-tensor quantization bugs
+            pipe.enable_sequential_cpu_offload()
+        pipe.vae.enable_slicing()
+        pipe.vae.enable_tiling()
 
     with pipeline_lock:
         current_pipe_key = pipe_key
