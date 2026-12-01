@@ -1,9 +1,10 @@
-import gc
 import io
 import json
 import os
 import queue
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -12,10 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Optional
 
-import imageio
-import numpy as np
-import torch
-from PIL import Image, ImageOps
+from PIL import Image
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -26,7 +24,7 @@ try:
 except Exception:
     GoogleTranslator = None
 
-app = FastAPI(title="Colab Video Studio v2 Backend")
+app = FastAPI(title="Colab Video Studio v3 Backend (Subprocess Isolated)")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -38,54 +36,69 @@ app.add_middleware(
 START_TIME = time.time()
 ACCESS_TOKEN = os.environ.get("CVS_ACCESS_TOKEN", "").strip()
 DRIVE_BACKUP_DIR = os.environ.get("CVS_DRIVE_DIR", "").strip()
-SHUTDOWN_SENTINEL = Path("/tmp/cvs_shutdown_request")
+SHUTDOWN_SENTINEL = Path(os.environ.get("CVS_SHUTDOWN_SENTINEL", "/tmp/cvs_shutdown_request"))
 
-OUTPUT_DIR = Path("/tmp/cvs_outputs")
-UPLOAD_DIR = Path("/tmp/cvs_uploads")
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+BASE_DIR = Path(__file__).resolve().parent
+STAGE1_SCRIPT = os.environ.get("CVS_STAGE1_SCRIPT", str(BASE_DIR / "worker_stage1.py"))
+STAGE2_SCRIPT = os.environ.get("CVS_STAGE2_SCRIPT", str(BASE_DIR / "worker_stage2.py"))
+
+OUTPUT_DIR = Path(os.environ.get("CVS_OUTPUT_DIR", "/tmp/cvs_outputs"))
+UPLOAD_DIR = Path(os.environ.get("CVS_UPLOAD_DIR", "/tmp/cvs_uploads"))
+WORK_DIR = Path(os.environ.get("CVS_WORK_DIR", "/tmp/cvs_work"))
+for _d in (OUTPUT_DIR, UPLOAD_DIR, WORK_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
 
 
-def detect_gpu_profile() -> dict:
-    if not torch.cuda.is_available():
+def query_gpu_nvidia_smi() -> dict:
+    """Query GPU via nvidia-smi without importing torch (keeps server RAM < 80MB)."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,memory.used",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        ).strip()
+        if not out:
+            raise RuntimeError("empty")
+        first_line = out.splitlines()[0]
+        parts = [p.strip() for p in first_line.split(",")]
+        name = parts[0]
+        total_gb = round(float(parts[1]) / 1024.0, 1)
+        used_gb = round(float(parts[2]) / 1024.0, 1)
+        if total_gb >= 36:
+            tier, label = "high", "A100/高階 BF16 滿血"
+        elif total_gb >= 20:
+            tier, label = "mid", "L4/24GB 加速最佳化"
+        else:
+            tier, label = "t4", "T4/15GB 子程序隔離防斷線"
+        return {
+            "gpu_name": name,
+            "vram_total_gb": total_gb,
+            "vram_used_gb": used_gb,
+            "gpu_tier": tier,
+            "precision_label": label,
+        }
+    except Exception:
         return {
             "gpu_name": "CPU (未偵測到 GPU)",
             "vram_total_gb": 0.0,
-            "gpu_tier": "cpu",
-            "precision_label": "CPU 模式",
+            "vram_used_gb": 0.0,
+            "gpu_tier": "t4",
+            "precision_label": "子程序隔離模式",
         }
-    props = torch.cuda.get_device_properties(0)
-    total_gb = round(props.total_memory / (1024**3), 1)
-    name = props.name
-    if total_gb >= 36:
-        tier = "high"
-        label = "A100/高階 BF16 滿血"
-    elif total_gb >= 20:
-        tier = "mid"
-        label = "L4/24GB 加速最佳化"
-    else:
-        tier = "t4"
-        label = "T4/15GB 低記憶體防爆最佳化"
-    return {
-        "gpu_name": name,
-        "vram_total_gb": total_gb,
-        "gpu_tier": tier,
-        "precision_label": label,
-    }
 
-
-GPU_PROFILE = detect_gpu_profile()
 
 # State
 jobs_lock = threading.Lock()
 jobs_map: Dict[str, dict] = {}
 jobs_order: List[str] = []
 job_queue: "queue.Queue[str]" = queue.Queue()
-
-pipeline_lock = threading.Lock()
-current_pipe_key: Optional[str] = None
-current_pipe = None
 worker_busy = False
+active_model_label: Optional[str] = None
 
 
 def verify_token(x_access_token: Optional[str], query_token: Optional[str] = None):
@@ -132,193 +145,62 @@ def translate_and_enhance(prompt: str, auto_enhance: bool) -> str:
     return translated
 
 
-def free_memory():
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-
-def unload_pipeline():
-    global current_pipe_key, current_pipe
-    with pipeline_lock:
-        if current_pipe is not None:
-            del current_pipe
-            current_pipe = None
-            current_pipe_key = None
-            free_memory()
-
-
 def update_job(job_id: str, **kwargs):
     with jobs_lock:
         if job_id in jobs_map:
             jobs_map[job_id].update(kwargs)
 
 
-def encode_prompt_low_ram(model_id: str, prompt: str, negative_prompt: Optional[str], dtype, job_id: str):
-    """
-    Two-stage low-RAM encoder:
-    Loads T5 text_encoder in 4-bit directly on GPU (~2.8GB VRAM, ~1GB RAM),
-    encodes prompt embeddings, then immediately frees T5 before loading the video transformer.
-    This prevents Colab T4's 12.7GB System RAM OOM crash!
-    """
-    from transformers import BitsAndBytesConfig, T5EncoderModel, T5Tokenizer
-
-    update_job(job_id, progress=7, message="正在載入文字編碼器（低記憶體防爆模式）...")
-    tokenizer = T5Tokenizer.from_pretrained(model_id, subfolder="tokenizer")
-    bnb_cfg = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=dtype,
+def run_isolated_stage(cmd: List[str], job_id: str, stage_name: str):
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
     )
-    text_encoder = T5EncoderModel.from_pretrained(
-        model_id,
-        subfolder="text_encoder",
-        quantization_config=bnb_cfg,
-        device_map={"": 0},
-        low_cpu_mem_usage=True,
-    )
-    text_encoder.eval()
-
-    def _encode(text: str, max_len: int):
-        inputs = tokenizer(
-            text,
-            padding="max_length",
-            max_length=max_len,
-            truncation=True,
-            add_special_tokens=True,
-            return_tensors="pt",
-        )
-        input_ids = inputs.input_ids.to("cuda")
-        attn_mask = inputs.attention_mask.to("cuda")
-        with torch.no_grad():
-            embeds = text_encoder(input_ids, attention_mask=attn_mask)[0].to(dtype=dtype)
-        return embeds, attn_mask
-
-    max_len = 128 if "LTX" in model_id else 226
-    prompt_embeds, prompt_mask = _encode(prompt, max_len)
-    neg_embeds, neg_mask = (None, None)
-    if negative_prompt is not None:
-        neg_embeds, neg_mask = _encode(negative_prompt, max_len)
-
-    del text_encoder
-    del tokenizer
-    free_memory()
-    return prompt_embeds, prompt_mask, neg_embeds, neg_mask
-
-
-def load_video_pipeline(quality: str, mode: str, dtype, job_id: str):
-    global current_pipe_key, current_pipe
-    pipe_key = f"{quality}:{mode}"
-
-    with pipeline_lock:
-        if current_pipe_key == pipe_key and current_pipe is not None:
-            return current_pipe
-
-    display_name = {
-        "fast:t2v": "LTX-Video (T2V)",
-        "fast:i2v": "LTX-Video (I2V)",
-        "quality:t2v": "CogVideoX-5B (T2V)",
-        "quality:i2v": "CogVideoX-5B (I2V)",
-    }[pipe_key]
-
-    update_job(job_id, progress=10, message=f"正在載入影片生成模型 {display_name}...")
-    unload_pipeline()
-
-    from diffusers import (
-        CogVideoXDPMScheduler,
-        CogVideoXImageToVideoPipeline,
-        CogVideoXPipeline,
-        LTXImageToVideoPipeline,
-        LTXPipeline,
-    )
-
-    tier = GPU_PROFILE["gpu_tier"]
-
-    if quality == "fast":
-        model_id = "Lightricks/LTX-Video"
-        pipe_cls = LTXPipeline if mode == "t2v" else LTXImageToVideoPipeline
-        # text_encoder=None saves ~9.5GB System RAM and ~9.5GB VRAM!
-        pipe = pipe_cls.from_pretrained(
-            model_id,
-            text_encoder=None,
-            tokenizer=None,
-            torch_dtype=dtype,
-            low_cpu_mem_usage=True,
-        )
-        pipe.to("cuda")
-        pipe.vae.enable_tiling()
-    else:
-        model_id = "THUDM/CogVideoX-5b" if mode == "t2v" else "THUDM/CogVideoX-5b-I2V"
-        pipe_cls = CogVideoXPipeline if mode == "t2v" else CogVideoXImageToVideoPipeline
-        pipe = pipe_cls.from_pretrained(
-            model_id,
-            text_encoder=None,
-            tokenizer=None,
-            torch_dtype=dtype,
-            low_cpu_mem_usage=True,
-        )
-        pipe.scheduler = CogVideoXDPMScheduler.from_config(
-            pipe.scheduler.config, timestep_spacing="trailing"
-        )
-        if tier == "high":
-            pipe.to("cuda")
-        elif tier == "mid":
-            pipe.enable_model_cpu_offload()
+    tail_lines: List[str] = []
+    assert proc.stdout is not None
+    for raw_line in proc.stdout:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("PROGRESS:"):
+            try:
+                payload = json.loads(line[len("PROGRESS:"):])
+                update_job(
+                    job_id,
+                    progress=int(payload.get("progress", 0)),
+                    message=str(payload.get("message", "")),
+                )
+            except Exception:
+                pass
         else:
-            pipe.enable_sequential_cpu_offload()
-        pipe.vae.enable_slicing()
-        pipe.vae.enable_tiling()
+            tail_lines.append(line)
+            if len(tail_lines) > 30:
+                tail_lines.pop(0)
 
-    with pipeline_lock:
-        current_pipe_key = pipe_key
-        current_pipe = pipe
+    rc = proc.wait()
+    if rc == 0:
+        return
 
-    return pipe
-
-
-def fit_image(img: Image.Image, width: int, height: int) -> Image.Image:
-    return ImageOps.fit(img.convert("RGB"), (width, height), method=Image.Resampling.LANCZOS)
-
-
-def postprocess_frames_aspect(frames, aspect_ratio: str):
-    if aspect_ratio == "16:9":
-        return frames
-    out = []
-    for frame in frames:
-        pil = frame if isinstance(frame, Image.Image) else Image.fromarray(np.asarray(frame))
-        if aspect_ratio == "1:1":
-            cropped = ImageOps.fit(pil, (480, 480), method=Image.Resampling.LANCZOS)
-        elif aspect_ratio == "9:16":
-            cropped = ImageOps.fit(pil, (480, 848), method=Image.Resampling.LANCZOS)
-        else:
-            cropped = pil
-        out.append(cropped)
-    return out
-
-
-def save_mp4_mobile(frames, out_path: Path, fps: int):
-    try:
-        writer = imageio.get_writer(
-            str(out_path),
-            fps=fps,
-            codec="libx264",
-            pixelformat="yuv420p",
-            macro_block_size=1,
-            quality=8,
+    joined = "\n".join(tail_lines)
+    if rc == -9 or rc == 137:
+        raise RuntimeError(
+            f"{stage_name}因系統記憶體 (RAM) 不足中止 (SIGKILL -9)，後端仍保持連線。"
+            "建議在 Colab 點「執行階段 → 變更執行階段類型」開啟「高 RAM」或切換至 L4 GPU。"
         )
-        for frame in frames:
-            arr = np.asarray(frame)
-            if arr.dtype != np.uint8:
-                arr = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
-            writer.append_data(arr)
-        writer.close()
-    except Exception:
-        from diffusers.utils import export_to_video
-        export_to_video(frames, str(out_path), fps=fps)
+    if "CUDA out of memory" in joined or "OutOfMemoryError" in joined:
+        raise RuntimeError(
+            f"{stage_name}時 GPU 記憶體 (VRAM) 不足。"
+            "建議改選「⚡ 快速出片 (LTX-Video)」或在 Colab 切換至 L4 / A100 GPU。"
+        )
+    short_err = tail_lines[-1] if tail_lines else f"Exit code {rc}"
+    raise RuntimeError(f"{stage_name}失敗 ({rc})：{short_err}")
 
 
 def process_job(job_id: str):
-    global worker_busy
+    global worker_busy, active_model_label
     with jobs_lock:
         job = jobs_map.get(job_id)
         if not job or job["state"] == "cancelled":
@@ -329,6 +211,7 @@ def process_job(job_id: str):
         job["message"] = "正在翻譯與最佳化提示詞..."
 
     worker_busy = True
+    embeds_path = WORK_DIR / f"{job_id}_embeds.pt"
     try:
         enhanced = translate_and_enhance(job["prompt"], job["auto_enhance"])
         update_job(job_id, enhanced_prompt=enhanced, progress=4)
@@ -336,13 +219,17 @@ def process_job(job_id: str):
         quality = job["quality"]
         mode = job["mode"]
         aspect = job["aspect_ratio"]
-        tier = GPU_PROFILE["gpu_tier"]
-        dtype = torch.float16 if tier == "t4" else torch.bfloat16
+        gpu_info = query_gpu_nvidia_smi()
+        tier = gpu_info["gpu_tier"]
+        dtype_flag = "fp16" if tier == "t4" else "bf16"
 
         model_id = (
             "Lightricks/LTX-Video"
             if quality == "fast"
             else ("THUDM/CogVideoX-5b" if mode == "t2v" else "THUDM/CogVideoX-5b-I2V")
+        )
+        active_model_label = (
+            f"LTX-Video ({mode.upper()})" if quality == "fast" else f"CogVideoX-5B ({mode.upper()})"
         )
         neg_prompt = (
             "worst quality, inconsistent motion, blurry, jittery, distorted"
@@ -350,95 +237,43 @@ def process_job(job_id: str):
             else ""
         )
 
-        # Free video model first if switching or on T4 so T5 4-bit has clean VRAM
-        if tier == "t4":
-            unload_pipeline()
-
-        prompt_embeds, prompt_mask, neg_embeds, neg_mask = encode_prompt_low_ram(
-            model_id, enhanced, neg_prompt, dtype, job_id
+        # Stage 1: Isolated 4-bit T5 encoding subprocess (100% OS RAM returned on exit)
+        run_isolated_stage(
+            [
+                sys.executable,
+                STAGE1_SCRIPT,
+                "--model-id", model_id,
+                "--prompt", enhanced,
+                "--negative-prompt", neg_prompt,
+                "--dtype", dtype_flag,
+                "--out", str(embeds_path),
+            ],
+            job_id,
+            "文字編碼階段",
         )
 
-        pipe = load_video_pipeline(quality, mode, dtype, job_id)
-        update_job(job_id, progress=14, message="模型就緒，開始 GPU 影片推論...")
-
-        seed = int(torch.seed() % (2**31))
-        generator = torch.Generator(device="cpu").manual_seed(seed)
-
-        if quality == "fast":
-            if tier == "t4":
-                dims = {"9:16": (416, 736), "16:9": (736, 416), "1:1": (512, 512)}
-                num_frames = 57
-                steps = 25
-            else:
-                dims = {"9:16": (480, 832), "16:9": (832, 480), "1:1": (640, 640)}
-                num_frames = 81
-                steps = 35
-            width, height = dims.get(aspect, (416, 736))
-            fps = 24
-
-            def step_cb(pipe_obj, step_idx, timestep, cb_kwargs):
-                pct = 14 + int(((step_idx + 1) / steps) * 78)
-                update_job(
-                    job_id,
-                    progress=min(pct, 92),
-                    message=f"LTX-Video GPU 推論中（第 {step_idx + 1} / {steps} 步）...",
-                )
-                return cb_kwargs
-
-            kwargs = {
-                "prompt_embeds": prompt_embeds,
-                "prompt_attention_mask": prompt_mask,
-                "negative_prompt_embeds": neg_embeds,
-                "negative_prompt_attention_mask": neg_mask,
-                "width": width,
-                "height": height,
-                "num_frames": num_frames,
-                "num_inference_steps": steps,
-                "guidance_scale": 3.0,
-                "generator": generator,
-                "callback_on_step_end": step_cb,
-            }
-            if mode == "i2v":
-                img_path = Path(job["image_path"])
-                kwargs["image"] = fit_image(Image.open(img_path), width, height)
-
-            frames = pipe(**kwargs).frames[0]
-        else:
-            steps = 30 if tier == "t4" else 40
-            num_frames = 49
-            fps = 8
-
-            def step_cb(pipe_obj, step_idx, timestep, cb_kwargs):
-                pct = 14 + int(((step_idx + 1) / steps) * 78)
-                update_job(
-                    job_id,
-                    progress=min(pct, 92),
-                    message=f"CogVideoX-5B 推論中（第 {step_idx + 1} / {steps} 步）...",
-                )
-                return cb_kwargs
-
-            kwargs = {
-                "prompt_embeds": prompt_embeds,
-                "negative_prompt_embeds": neg_embeds,
-                "num_videos_per_prompt": 1,
-                "num_inference_steps": steps,
-                "num_frames": num_frames,
-                "guidance_scale": 6.0,
-                "generator": generator,
-                "callback_on_step_end": step_cb,
-            }
-            if mode == "i2v":
-                img_path = Path(job["image_path"])
-                kwargs["image"] = fit_image(Image.open(img_path), 720, 480)
-
-            frames = pipe(**kwargs).frames[0]
-            frames = postprocess_frames_aspect(frames, aspect)
-
-        update_job(job_id, progress=95, message="正在編碼為手機相容 MP4 (H.264)...")
         ts = time.strftime("%Y%m%d_%H%M%S")
         filename = f"cvs_{quality}_{mode}_{ts}_{job_id[:6]}.mp4"
         out_path = OUTPUT_DIR / filename
-        save_mp4_mobile(frames, out_path, fps=fps)
+
+        # Stage 2: Isolated video generation subprocess
+        stage2_cmd = [
+            sys.executable,
+            STAGE2_SCRIPT,
+            "--quality", quality,
+            "--mode", mode,
+            "--aspect-ratio", aspect,
+            "--tier", tier,
+            "--embeds", str(embeds_path),
+            "--out", str(out_path),
+        ]
+        if mode == "i2v" and job.get("image_path"):
+            stage2_cmd.extend(["--image", job["image_path"]])
+
+        run_isolated_stage(stage2_cmd, job_id, "影片生成階段")
+
+        if not out_path.exists():
+            raise RuntimeError("影片輸出檔案不存在，請重試。")
 
         drive_backed_up = False
         if DRIVE_BACKUP_DIR and os.path.isdir(DRIVE_BACKUP_DIR):
@@ -463,12 +298,17 @@ def process_job(job_id: str):
             job_id,
             state="failed",
             error=str(exc),
-            message="生成失敗",
+            message="生成失敗（後端仍保持連線）",
             completed_at=time.time(),
         )
     finally:
         worker_busy = False
-        free_memory()
+        active_model_label = None
+        if embeds_path.exists():
+            try:
+                embeds_path.unlink()
+            except Exception:
+                pass
 
 
 def worker_loop():
@@ -514,25 +354,16 @@ class T2VJobRequest(BaseModel):
 @app.get("/api/health")
 def health(x_access_token: Optional[str] = Header(default=None)):
     verify_token(x_access_token)
-    vram_used = 0.0
-    if torch.cuda.is_available():
-        free_b, total_b = torch.cuda.mem_get_info()
-        vram_used = round((total_b - free_b) / (1024**3), 1)
-    model_names = {
-        "fast:t2v": "LTX-Video (T2V)",
-        "fast:i2v": "LTX-Video (I2V)",
-        "quality:t2v": "CogVideoX-5B (T2V)",
-        "quality:i2v": "CogVideoX-5B (I2V)",
-    }
+    gpu = query_gpu_nvidia_smi()
     return {
         "status": "ok",
-        "gpu_name": GPU_PROFILE["gpu_name"],
-        "gpu_tier": GPU_PROFILE["gpu_tier"],
-        "precision_label": GPU_PROFILE["precision_label"],
-        "vram_total_gb": GPU_PROFILE["vram_total_gb"],
-        "vram_used_gb": vram_used,
+        "gpu_name": gpu["gpu_name"],
+        "gpu_tier": gpu["gpu_tier"],
+        "precision_label": gpu["precision_label"],
+        "vram_total_gb": gpu["vram_total_gb"],
+        "vram_used_gb": gpu["vram_used_gb"],
         "uptime_sec": int(time.time() - START_TIME),
-        "loaded_model": model_names.get(current_pipe_key) if current_pipe_key else None,
+        "loaded_model": active_model_label or "子程序自動釋放（待命中）",
         "busy": worker_busy,
         "drive_backup": bool(DRIVE_BACKUP_DIR and os.path.isdir(DRIVE_BACKUP_DIR)),
     }
@@ -677,9 +508,7 @@ def get_video(
 @app.post("/api/unload")
 def api_unload(x_access_token: Optional[str] = Header(default=None)):
     verify_token(x_access_token)
-    if worker_busy:
-        raise HTTPException(status_code=409, detail="GPU 正在運算中，請等目前影片完成後再清空")
-    unload_pipeline()
+    # With subprocess isolation, GPU & RAM are automatically reclaimed after every job!
     return {"ok": True}
 
 
