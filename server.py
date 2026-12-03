@@ -140,9 +140,20 @@ def translate_to_english(text: str) -> str:
 def translate_and_enhance(prompt: str, auto_enhance: bool) -> str:
     base = prompt.strip()
     translated = translate_to_english(base) if (auto_enhance and has_non_ascii(base)) else base
-    if auto_enhance:
-        return f"{translated}, high detail, smooth natural motion, crisp focus, high quality video"
-    return translated
+    if not auto_enhance:
+        return translated
+    # Expand short prompts into rich cinematic director descriptions (critical for Wan 2.1 & LTX quality)
+    if len(translated.split()) < 22:
+        return (
+            f"A cinematic, photorealistic live-action film shot of {translated}. "
+            "Medium wide establishing shot with smooth steady camera movement, "
+            "rich natural textures, realistic physics and lighting, volumetric depth, "
+            "cinematic color grading, shallow depth of field, ultra detailed, 4k film grain."
+        )
+    return (
+        f"{translated}. Photorealistic cinematic lighting, smooth natural motion, "
+        "rich textures, sharp focus, high quality film look."
+    )
 
 
 def update_job(job_id: str, **kwargs):
@@ -223,40 +234,32 @@ def process_job(job_id: str):
         tier = gpu_info["gpu_tier"]
         dtype_flag = "fp16" if tier == "t4" else "bf16"
 
-        model_id = (
-            "Lightricks/LTX-Video"
-            if quality == "fast"
-            else ("THUDM/CogVideoX-5b" if mode == "t2v" else "THUDM/CogVideoX-5b-I2V")
-        )
         active_model_label = (
-            f"LTX-Video ({mode.upper()})" if quality == "fast" else f"CogVideoX-5B ({mode.upper()})"
+            "Wan 2.1 1.3B (T2V)" if mode == "t2v" else "LTX-Video (I2V)"
         )
-        neg_prompt = (
-            "worst quality, inconsistent motion, blurry, jittery, distorted"
-            if quality == "fast"
-            else ""
-        )
-
-        # Stage 1: Isolated 4-bit T5 encoding subprocess (100% OS RAM returned on exit)
-        run_isolated_stage(
-            [
-                sys.executable,
-                STAGE1_SCRIPT,
-                "--model-id", model_id,
-                "--prompt", enhanced,
-                "--negative-prompt", neg_prompt,
-                "--dtype", dtype_flag,
-                "--out", str(embeds_path),
-            ],
-            job_id,
-            "文字編碼階段",
-        )
+        neg_prompt = "worst quality, inconsistent motion, blurry, jittery, distorted"
 
         ts = time.strftime("%Y%m%d_%H%M%S")
         filename = f"cvs_{quality}_{mode}_{ts}_{job_id[:6]}.mp4"
         out_path = OUTPUT_DIR / filename
 
-        # Stage 2: Isolated video generation subprocess
+        if mode == "i2v":
+            # Stage 1: Isolated 4-bit T5 encoding subprocess for LTX-Video I2V
+            run_isolated_stage(
+                [
+                    sys.executable,
+                    STAGE1_SCRIPT,
+                    "--model-id", "Lightricks/LTX-Video",
+                    "--prompt", enhanced,
+                    "--negative-prompt", neg_prompt,
+                    "--dtype", dtype_flag,
+                    "--out", str(embeds_path),
+                ],
+                job_id,
+                "文字編碼階段",
+            )
+
+        # Stage 2: Isolated video generation subprocess (Wan 2.1 for T2V, LTX-Video for I2V)
         stage2_cmd = [
             sys.executable,
             STAGE2_SCRIPT,
@@ -264,11 +267,13 @@ def process_job(job_id: str):
             "--mode", mode,
             "--aspect-ratio", aspect,
             "--tier", tier,
-            "--embeds", str(embeds_path),
+            "--prompt", enhanced,
             "--out", str(out_path),
         ]
-        if mode == "i2v" and job.get("image_path"):
-            stage2_cmd.extend(["--image", job["image_path"]])
+        if mode == "i2v":
+            stage2_cmd.extend(["--embeds", str(embeds_path)])
+            if job.get("image_path"):
+                stage2_cmd.extend(["--image", job["image_path"]])
 
         run_isolated_stage(stage2_cmd, job_id, "影片生成階段")
 
